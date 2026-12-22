@@ -7,8 +7,10 @@ model, not verification of the manufactured exoskeleton or a safety approval.
 
 Install: pip install numpy scipy matplotlib ezdxf
 Run: python cam_shape_generation_v4.py --out cam_output
-Change P (polyester travel), p(theta) (reference torque shape), sweep,
-bungee configuration and physical limits via the inputs below / CLI.
+Change P (desired peak loading torque, N m), p_theta (bell peak angle,
+degrees), measured polyester travel, bungees and physical limits via CLI.
+P=0 automatically uses the available bungee energy. A positive P remains
+fixed; impossible requests are rejected instead of silently rescaling.
 """
 from argparse import ArgumentParser
 from dataclasses import dataclass
@@ -28,7 +30,8 @@ class Settings:
     bungee_max: float = 0.70
     bungee_pre: float = 0.10  # estimate from V3; replace with measured preload
     bungee_length_mm: float = 320.0  # report, each cord's unstretched length
-    cord_travel_mm: float = 200.0  # P: measured polyester cord travel (not bungee travel)
+    cord_travel_mm: float = 200.0  # estimated polyester travel, not bungee travel
+    P: float = 0.0  # requested peak loading torque in N m; 0 = energy-limited automatic
     body_mass_kg: float = 70.0
     height_m: float = 1.75
     peak_torque_angle_deg: float = 40.0
@@ -81,6 +84,8 @@ def validate(s):
         raise ValueError("Lengths, mass, preload-related dimensions and curvature must be positive.")
     if not (0 <= s.tau_floor_frac <= 1 and s.k_shape > 1 and 0 < s.efficiency <= 1):
         raise ValueError("Invalid bell shape, floor or efficiency.")
+    if not np.isfinite(s.P) or s.P < 0:
+        raise ValueError("P must be a nonnegative peak loading torque (0 = automatic).")
     if min(s.bungee_cord_radius_mm, s.polyester_cord_radius_mm) < 0:
         raise ValueError("Cord radii cannot be negative.")
     if s.max_radius_mm <= s.hub_clearance_mm or s.steps < 180 or not 3 <= s.harmonics <= 30:
@@ -116,14 +121,9 @@ def solve(s=Settings(), reference_fn=None):
     if not s.hub_clearance_mm <= polyester_radius_mm <= s.max_radius_mm:
         raise ValueError("Polyester pulley does not fit the requested hub/outer radius.")
     L0 = s.bungee_length_mm / 1000
-    delta_eps = s.bungee_max - s.bungee_pre
-    P_b = s.bungee_length_mm * delta_eps  # bungee extension, distinct from polyester P
-    mean_h = P_b / cam_rot
     h_min = s.hub_clearance_mm + s.bungee_cord_radius_mm
     h_max = s.max_radius_mm + s.bungee_cord_radius_mm
     rho_min = s.min_curvature_mm + s.bungee_cord_radius_mm
-    if not max(h_min, rho_min) <= mean_h <= h_max:
-        raise ValueError("Required average bungee moment arm cannot fit the geometry bounds.")
 
     hip_deg = np.linspace(0, s.bend_angle, s.steps+1)
     hip_rad = np.deg2rad(hip_deg)
@@ -141,11 +141,23 @@ def solve(s=Settings(), reference_fn=None):
 
     # Same energy inversion as V3, with independent measured P and bungee length.
     available_work = stored_work(s.bungee_max)
-    torque_scale = available_work / ref_work[-1]
+    auto_scale = available_work / ref_work[-1]
+    torque_scale = s.P / ref.max() if s.P > 0 else auto_scale
     target_work = torque_scale * ref_work
+    if target_work[-1] > available_work + 1e-9:
+        raise ValueError(f"P demands {target_work[-1]:.2f} J but the bungees can store "
+                         f"{available_work:.2f} J; peak limit for this shape is "
+                         f"{auto_scale*ref.max():.2f} N m.")
+    end_strain = (s.bungee_max if s.P == 0 else
+                  brentq(lambda e: stored_work(e)-min(target_work[-1],available_work),
+                         s.bungee_pre,s.bungee_max))
+    P_b = s.bungee_length_mm*(end_strain-s.bungee_pre)
+    mean_h = P_b/cam_rot
+    if not max(h_min,rho_min) <= mean_h <= h_max:
+        raise ValueError("Requested peak torque requires a mean moment arm outside the geometry bounds.")
     strain = np.array([s.bungee_pre] + [
         brentq(lambda e: stored_work(e)-w, s.bungee_pre, s.bungee_max)
-        for w in target_work[1:-1]] + [s.bungee_max])
+        for w in target_work[1:-1]] + [end_strain])
     required_arm = s.bungee_length_mm*np.diff(strain)/np.diff(phi)
     phi_mid = (phi[:-1]+phi[1:])/2
 
@@ -223,6 +235,7 @@ def solve(s=Settings(), reference_fn=None):
                 target_torque=target_torque,loading_torque=actual_torque,
                 return_torque=s.efficiency*actual_torque,torque_scale=torque_scale,
                 achieved_strain=achieved_strain,available_work=available_work,
+                stored_energy=float(stored_work(achieved_strain[-1])),
                 bungee_payout_mm=P_b,profile_error_nm=np.sqrt(np.mean((actual_torque-target_torque)**2)),
                 max_profile_error_nm=np.max(np.abs(actual_torque-target_torque)),
                 max_radius_mm=r.max(),min_radius_mm=r.min(),
@@ -276,7 +289,10 @@ def main():
     for name,default in vars(Settings()).items():
         kwargs={"default":default,"type":type(default)}
         if name=="profile": kwargs["choices"]=["gamma","sine"]
-        p.add_argument("--"+name.replace("_","-"),**kwargs)
+        flags=["--"+name.replace("_","-")]
+        if name=="P": flags.append("--peak-torque")
+        if name=="peak_torque_angle_deg": flags.append("--p-theta")
+        p.add_argument(*flags,**kwargs)
     a=p.parse_args()
     s=Settings(**{k:getattr(a,k) for k in vars(Settings())})
     try:
@@ -286,8 +302,8 @@ def main():
         p.error(str(e))
     print(f"Polyester arm: {r['polyester_arm_mm']:.3f} mm")
     print(f"Bungee payout: {r['bungee_payout_mm']:.3f} mm; strain: {r['achieved_strain'][-1]:.1%}")
-    print(f"Stored energy above preload: {r['available_work']:.3f} J")
-    print(f"Energy-scaled reference factor: {r['torque_scale']:.1%}")
+    print(f"Stored energy above preload: {r['stored_energy']:.3f} J of {r['available_work']:.3f} J available")
+    print(f"Reference scale factor: {r['torque_scale']:.1%}")
     print(f"Predicted peak loading: {r['loading_torque'].max():.3f} N m; estimated return peak: {r['return_torque'].max():.3f} N m")
     print(f"Target vs loading RMSE: {r['profile_error_nm']:.3f} N m; max error: {r['max_profile_error_nm']:.3f} N m")
     print(f"Cam solid radii: {r['min_radius_mm']:.3f} to {r['max_radius_mm']:.3f} mm; minimum curvature radius: {r['min_curvature_mm']:.3f} mm")
